@@ -1,0 +1,104 @@
+#!/bin/bash
+
+# ============================================================
+#  ATENCIONES — CLI Automation
+#  Uso: ./automation/atenciones <comando>
+# ============================================================
+
+set -e
+cd "$(cd "$(dirname "$0")/.." && pwd)"
+
+LIB="automation/lib"
+for mod in colors checks env docker setup; do
+    . "$LIB/$mod.sh"
+done
+
+# Estado de dependencias (se setean bajo demanda en cada comando)
+HAS_PHP=false; HAS_COMPOSER=false; HAS_NODE=false
+HAS_NPM=false; HAS_DOCKER=false; HAS_PDO_PGSQL=false
+
+COMMAND="${1:-help}"
+
+case "$COMMAND" in
+    start)
+        check_dep php && HAS_PHP=true
+        check_dep docker && HAS_DOCKER=true
+        composer install --no-interaction --prefer-dist 2>/dev/null || true
+        npm install 2>/dev/null || true
+        setup_key
+        start_docker_if_needed
+        setup_migrate
+        setup_build
+        show_summary
+        ;;
+    dev)
+        check_dep php && HAS_PHP=true
+        check_dep docker && HAS_DOCKER=true
+        composer install --no-interaction --prefer-dist 2>/dev/null || true
+        npm install 2>/dev/null || true
+        setup_key
+        start_docker_if_needed
+        setup_migrate
+        setup_dev
+        ;;
+    stop)   docker_stop ;;
+    down)   docker_down ;;
+    clean)  docker_clean ;;
+    prune)  docker_prune ;;
+    fresh)  docker_fresh ;;
+    up)     docker_up ;;
+    volumes|vols) docker_volumes ;;
+    build)  setup_build ;;
+    key)    setup_key ;;
+    test)   run_artisan test "${@:2}" ;;
+    tinker) run_artisan tinker ;;
+    migrate) run_artisan migrate:fresh --seed --force ;;
+    make-model|make:model)   run_artisan make:model "${@:2}" ;;
+    make-controller|make:controller) run_artisan make:controller "${@:2}" ;;
+    make-migration|make:migration)   run_artisan make:migration "${@:2}" ;;
+    artisan) run_artisan "${@:2}" ;;
+    shell)  docker_shell ;;
+    logs)
+        if command -v docker &>/dev/null; then
+            docker compose logs -f
+        else
+            tail -f storage/logs/laravel.log 2>/dev/null || error "No hay logs"
+        fi
+        ;;
+    env)
+        check_dep php && HAS_PHP=true
+        check_dep docker && HAS_DOCKER=true
+        setup_env
+        ;;
+    *)
+        echo "Uso: ./automation/atenciones <comando>"
+        echo
+        echo "  Inicialización:"
+        echo "    start       Instalación completa + build"
+        echo "    dev         Instalación completa + npm run dev"
+        echo "    migrate     Solo migrar y seedear"
+        echo "    build       Compilar assets"
+        echo "    key         Generar APP_KEY"
+        echo
+        echo "  Docker:"
+        echo "    up          docker compose up -d"
+        echo "    stop        docker compose stop"
+        echo "    down        docker compose down"
+        echo "    clean       down + eliminar volúmenes del proyecto"
+        echo "    prune       Limpieza profunda (solo este proyecto)"
+        echo "    fresh       down -v (prepara para fresh start)"
+        echo "    volumes     Listar/eliminar volúmenes del proyecto"
+        echo "    logs        Ver logs"
+        echo
+        echo "  Otros:"
+        echo "    test        Ejecutar tests"
+        echo "    tinker      Consola interactiva PHP"
+        echo "    shell       Entrar al contenedor bash"
+        echo "    artisan     Ejecutar cualquier comando artisan"
+        echo "    make:model  Crear un nuevo modelo"
+        echo "    make:migration Crear migración"
+        echo "    make:controller Crear controlador"
+        echo "    env         Reconfigurar .env"
+        echo
+        ;;
+esac

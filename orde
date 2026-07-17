@@ -1,0 +1,351 @@
+#!/bin/bash
+set -e
+# ──────────────────────────────────────────────────────────
+#  Orde — Automation CLI
+#  Interactive menu para levantar, formatear y mantener
+# ──────────────────────────────────────────────────────────
+
+RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'
+CYAN='\033[0;36m'; BOLD='\033[1m'; NC='\033[0m'
+
+PROJECT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$PROJECT_DIR"
+
+detect_shell() {
+    if command -v whiptail &>/dev/null; then
+        echo "whiptail"
+    elif [[ -n "$TERM" && "$TERM" != "dumb" ]]; then
+        echo "raw"
+    else
+        echo "raw"
+    fi
+}
+
+SHELL_UI=$(detect_shell)
+USE_SAIL=false
+[[ -f vendor/laravel/sail/bin/sail ]] && USE_SAIL=true
+
+# ── Helpers ───────────────────────────────────────────────
+
+msg()   { echo -e "${GREEN}✓${NC} $1"; }
+warn()  { echo -e "${YELLOW}⚠${NC} $1"; }
+err()   { echo -e "${RED}✗${NC} $1"; exit 1; }
+spacer(){ echo ""; }
+
+title() {
+    echo -e "${CYAN}${BOLD}"
+    echo "  ╔═══════════════════════════════════════╗"
+    printf "  ║  %-39s ║\n" "$1"
+    echo "  ╚═══════════════════════════════════════╝"
+    echo -e "${NC}"
+}
+
+check_sail() {
+    if ! $USE_SAIL; then
+        warn "Laravel Sail no está instalado. Ejecuta: composer require laravel/sail --dev"
+        exit 1
+    fi
+}
+
+sail() {
+    vendor/bin/sail "$@"
+}
+
+# ── Acciones ────────────────────────────────────────────
+
+action_start() {
+    check_sail
+    title "Iniciando entorno de desarrollo"
+
+    if [[ ! -f .env ]]; then
+        cp .env.sail .env
+        msg ".env creado desde .env.sail"
+    fi
+
+    if ! grep -q "^APP_KEY=" .env || grep -q "^APP_KEY=$" .env; then
+        warn "Generando APP_KEY..."
+        vendor/bin/sail run --rm app php artisan key:generate
+    fi
+
+    sail up -d
+
+    echo -n "  Esperando a PostgreSQL... "
+    until sail exec pgsql pg_isready -q -U postgres 2>/dev/null; do
+        sleep 1
+        echo -n "."
+    done
+    echo " listo!"
+
+    if sail exec laravel.test php artisan migrate --status 2>/dev/null | grep -q "No migrations"; then
+        warn "Ejecutando migraciones..."
+        sail artisan migrate --seed
+    fi
+
+    sail artisan storage:link 2>/dev/null || true
+
+    spacer
+    msg "App:    http://localhost"
+    msg "Vite:   http://localhost:5173"
+    msg "PgAdmin: http://localhost:5050 (admin@admin.com / admin)"
+}
+
+action_stop() {
+    check_sail
+    title "Deteniendo contenedores"
+    sail down
+    msg "Contenedores detenidos"
+}
+
+action_shell() {
+    check_sail
+    title "Entrando al contenedor"
+    sail shell
+}
+
+action_logs() {
+    check_sail
+    title "Logs del contenedor (Ctrl+C para salir)"
+    sail logs -f
+}
+
+action_format() {
+    title "Formateando código"
+
+    echo -e "${YELLOW}  PHP (Pint)...${NC}"
+    if ./vendor/bin/pint --test &>/dev/null; then
+        msg "PHP ya está formateado"
+    else
+        ./vendor/bin/pint
+        msg "PHP formateado"
+    fi
+
+    echo -e "${YELLOW}  JS/CSS (Prettier)...${NC}"
+    if npx prettier --check resources/js/ &>/dev/null; then
+        msg "JS/CSS ya está formateado"
+    else
+        npx prettier --write resources/js/
+        msg "JS/CSS formateado"
+    fi
+
+    echo -e "${YELLOW}  Lint (ESLint)...${NC}"
+    if npx eslint resources/js/ --max-warnings 0 &>/dev/null; then
+        msg "JS sin errores"
+    else
+        npx eslint resources/js/ --fix
+        msg "JS lint corregido"
+    fi
+}
+
+action_build() {
+    title "Compilando assets"
+
+    echo -e "${YELLOW}  Vite build...${NC}"
+    if $USE_SAIL; then
+        sail npm run build
+    else
+        npm run build
+    fi
+    msg "Assets compilados"
+}
+
+action_migrate() {
+    title "Migraciones"
+    if $USE_SAIL && docker ps --format '{{.Names}}' | grep -q orde; then
+        sail artisan migrate --seed
+    else
+        php artisan migrate --seed
+    fi
+    msg "Migraciones ejecutadas"
+}
+
+action_setup() {
+    title "Setup completo del proyecto"
+
+    echo -e "${YELLOW}  1. Instalando dependencias PHP...${NC}"
+    composer install --no-interaction
+
+    echo -e "${YELLOW}  2. Instalando dependencias JS...${NC}"
+    npm install
+
+    echo -e "${YELLOW}  3. Configurando .env...${NC}"
+    if [[ ! -f .env ]]; then
+        if [[ "$1" == "docker" ]]; then
+            cp .env.sail .env
+            msg ".env creado desde .env.sail"
+        else
+            cp .env.example .env
+            msg ".env creado desde .env.example"
+            warn "Edita .env con tus datos de base de datos local"
+        fi
+    else
+        warn ".env ya existe — se omite"
+    fi
+
+    if grep -q "^APP_KEY=$" .env 2>/dev/null || grep -q "^APP_KEY=\"\"" .env 2>/dev/null; then
+        echo -e "${YELLOW}  4. Generando APP_KEY...${NC}"
+        php artisan key:generate
+    else
+        msg "APP_KEY ya existe"
+    fi
+
+    echo -e "${YELLOW}  5. Link storage...${NC}"
+    php artisan storage:link 2>/dev/null || true
+
+    echo -e "${YELLOW}  6. Compilando assets...${NC}"
+    npm run build
+
+    echo -e "${YELLOW}  7. Migrando base de datos...${NC}"
+    php artisan migrate --seed
+
+    spacer
+    msg "Setup completado!"
+    warn "Si usas Docker, corre ahora: ${CYAN}./automation/orde start${NC}"
+}
+
+action_fix_permissions() {
+    title "Corrigiendo permisos"
+
+    if ! git rev-parse --git-dir &>/dev/null; then
+        err "No es un repositorio git"
+    fi
+
+    git add .
+    echo -e "${YELLOW}  Aplicando permisos...${NC}"
+    sudo chmod -R 777 .
+    git restore .
+    git reset HEAD . &>/dev/null || true
+
+    msg "Permisos corregidos"
+}
+
+action_help() {
+    title "Orde — Automation CLI"
+    echo "  ${BOLD}USO:${NC} ./automation/orde [comando]"
+    spacer
+    echo "  ${BOLD}Comandos:${NC}"
+    echo "    start       Iniciar entorno Docker (Sail)"
+    echo "    stop        Detener contenedores Docker"
+    echo "    shell       Entrar al contenedor PHP"
+    echo "    logs        Ver logs del contenedor"
+    echo "    format      Formatear código (PHP + JS)"
+    echo "    build       Compilar assets (Vite)"
+    echo "    migrate     Ejecutar migraciones"
+    echo "    setup       Setup completo del proyecto"
+    echo "    setup:docker  Setup completo para Docker"
+    echo "    fix-perms   Corregir permisos de archivos"
+    echo "    menu        Mostrar menú interactivo"
+    spacer
+    echo "  ${BOLD}Ejemplos:${NC}"
+    echo "    ./automation/orde start"
+    echo "    ./automation/orde format"
+    echo "    ./automation/orde"
+    echo ""
+}
+
+# ── Menú interactivo ────────────────────────────────────
+
+menu_whiptail() {
+    local title="Orde — Automation"
+    local msg="Selecciona una opción:"
+    local choices=(
+        "start"     "Iniciar entorno Docker (Sail)"
+        "stop"      "Detener contenedores"
+        "shell"     "Entrar al contenedor"
+        "logs"      "Ver logs en vivo"
+        "format"    "Formatear código (PHP + JS)"
+        "build"     "Compilar assets (Vite)"
+        "migrate"   "Ejecutar migraciones + seed"
+        "setup"     "Setup completo (local)"
+        "setup-docker" "Setup completo (Docker)"
+        "fix-perms" "Corregir permisos"
+        "quit"      "Salir"
+    )
+
+    while true; do
+        local choice
+        choice=$(whiptail --title "$title" --menu "$msg" 22 65 11 "${choices[@]}" 3>&1 1>&2 2>&3)
+        [[ -z "$choice" || "$choice" == "quit" ]] && break
+        case "$choice" in
+            start)        action_start ;;
+            stop)         action_stop ;;
+            shell)        action_shell ;;
+            logs)         action_logs ;;
+            format)       action_format ;;
+            build)        action_build ;;
+            migrate)      action_migrate ;;
+            setup)        action_setup ;;
+            setup-docker) action_setup docker ;;
+            fix-perms)    action_fix_permissions ;;
+        esac
+        spacer
+        read -p "Presiona Enter para volver al menú..."
+    done
+    echo ""
+    msg "¡Hasta luego!"
+}
+
+menu_raw() {
+    local options=(
+        "start:Iniciar entorno Docker (Sail)"
+        "stop:Detener contenedores"
+        "shell:Entrar al contenedor"
+        "logs:Ver logs en vivo"
+        "format:Formatear código (PHP + JS)"
+        "build:Compilar assets (Vite)"
+        "migrate:Ejecutar migraciones + seed"
+        "setup-local:Setup completo (local)"
+        "setup-docker:Setup completo (Docker)"
+        "fix-perms:Corregir permisos"
+        "quit:Salir"
+    )
+
+    while true; do
+        title "Orde — Automation"
+        echo "  ${BOLD}Selecciona una opción:${NC}"
+        echo ""
+        local i=0
+        for opt in "${options[@]}"; do
+            i=$((i+1))
+            local label="${opt%%:*}"
+            local desc="${opt#*:}"
+            printf "  ${CYAN}%2d)${NC} %-14s %s\n" "$i" "$label" "$desc"
+        done
+        echo ""
+        read -p "  Opción [1-$i]: " choice
+
+        case "$choice" in
+            q|quit|${#options[@]}) echo ""; msg "¡Hasta luego!"; break ;;
+            1|start)        action_start ;;
+            2|stop)         action_stop ;;
+            3|shell)        action_shell ;;
+            4|logs)         action_logs ;;
+            5|format)       action_format ;;
+            6|build)        action_build ;;
+            7|migrate)      action_migrate ;;
+            8|setup-local)  action_setup ;;
+            9|setup-docker) action_setup docker ;;
+            10|fix-perms)   action_fix_permissions ;;
+            *)  warn "Opción inválida" ;;
+        esac
+        spacer
+        read -p "  Presiona Enter para continuar..."
+    done
+}
+
+# ── Main ────────────────────────────────────────────────
+
+[[ "$1" == "menu" || $# -eq 0 ]] && { [[ "$SHELL_UI" == "whiptail" ]] && menu_whiptail || menu_raw; exit 0; }
+
+case "$1" in
+    start)        action_start "$@" ;;
+    stop)         action_stop ;;
+    shell)        action_shell ;;
+    logs)         action_logs ;;
+    format)       action_format ;;
+    build)        action_build ;;
+    migrate)      action_migrate ;;
+    setup)        shift; action_setup "$@" ;;
+    fix-perms)    action_fix_permissions ;;
+    -h|--help|help) action_help ;;
+    *)            warn "Comando desconocido: $1"; action_help; exit 1 ;;
+esac
